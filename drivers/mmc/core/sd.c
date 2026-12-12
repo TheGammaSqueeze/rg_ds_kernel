@@ -438,7 +438,58 @@ static struct {
 	u8	strength_pref;
 	u8	card_types;
 	bool	card_sdr104;	/* the card offers SDR104 */
+	u8	clk_tier;	/* SDR104 clock tier in use, see below */
+	bool	strict_verify;	/* re-init after I/O errors: check harder */
+	u32	full_f_max;	/* host->f_max before a tier lowered it, or 0 */
 } sd_drv_state[SD_DRV_STATE_HOSTS];
+
+/*
+ * SDR104 clock tiers. Tier 0 is the host's own maximum (198 MHz on the RG DS
+ * Plus boot slot, from the CRU's 396 MHz source); tier 1 caps the clock at
+ * 150 MHz (148.5 MHz there). The board's margin at 198 MHz is thinner, so a
+ * card that cannot be tuned there gets SDR104 at the lower clock before it
+ * gives SDR104 up for DDR50. A host whose maximum is already 150 MHz or less
+ * has only tier 0.
+ */
+#define SD_SDR104_LOWER_CLOCK	150000000
+
+static u32 sd_full_f_max(struct mmc_host *host)
+{
+	u32 full = host->index < SD_DRV_STATE_HOSTS ?
+		sd_drv_state[host->index].full_f_max : 0;
+
+	return full ? full : host->f_max;
+}
+
+static int sd_clk_tiers(struct mmc_host *host)
+{
+	/* a host without a state slot cannot lower its clock */
+	if (host->index >= SD_DRV_STATE_HOSTS)
+		return 1;
+	return sd_full_f_max(host) > SD_SDR104_LOWER_CLOCK ? 2 : 1;
+}
+
+static int sd_clk_tier(struct mmc_host *host)
+{
+	return host->index < SD_DRV_STATE_HOSTS ?
+		sd_drv_state[host->index].clk_tier : 0;
+}
+
+static void sd_set_clk_tier(struct mmc_host *host, int tier)
+{
+	u32 full = sd_full_f_max(host);
+
+	if (host->index >= SD_DRV_STATE_HOSTS)
+		return;
+	if (tier) {
+		sd_drv_state[host->index].full_f_max = full;
+		host->f_max = min_t(u32, full, SD_SDR104_LOWER_CLOCK);
+	} else {
+		host->f_max = full;
+		sd_drv_state[host->index].full_f_max = 0;
+	}
+	sd_drv_state[host->index].clk_tier = tier;
+}
 
 /* The driver type the next init must ask for, or -1 to leave it alone */
 static int sd_drv_pref(struct mmc_host *host)
@@ -467,6 +518,7 @@ static bool sd_drv_card_sdr104(struct mmc_host *host)
 
 static void sd_drv_forget(struct mmc_host *host)
 {
+	sd_set_clk_tier(host, 0);
 	if (host->index < SD_DRV_STATE_HOSTS) {
 		sd_drv_state[host->index].strength_pref = 0;
 		sd_drv_state[host->index].card_types = 0;
@@ -717,37 +769,138 @@ static bool mmc_sd_use_tuning(struct mmc_card *card)
 
 static void mmc_sd_restore_caps(struct mmc_host *host);
 static int mmc_sd_init_card_fallback(struct mmc_host *host, u32 rocr,
-				     struct mmc_card *oldcard);
+				     struct mmc_card *oldcard, bool after_errors);
 
 /*
- * Second line of defence: check the negotiated mode can move a real sector.
+ * One multi-block read (CMD18 then CMD12), the way the block layer reads,
+ * into the pages of @sgl.
+ */
+static int mmc_sd_read_blocks(struct mmc_card *card, u32 sector,
+			      struct scatterlist *sgl, unsigned int sg_len,
+			      unsigned int blocks)
+{
+	struct mmc_request mrq = {};
+	struct mmc_command cmd = {};
+	struct mmc_command stop = {};
+	struct mmc_data data = {};
+
+	cmd.opcode = MMC_READ_MULTIPLE_BLOCK;
+	cmd.arg = mmc_card_blockaddr(card) ? sector : sector << 9;
+	cmd.flags = MMC_RSP_SPI_R1 | MMC_RSP_R1 | MMC_CMD_ADTC;
+
+	/* as the block layer stops a read */
+	stop.opcode = MMC_STOP_TRANSMISSION;
+	stop.flags = MMC_RSP_SPI_R1 | MMC_RSP_R1 | MMC_CMD_AC;
+
+	data.blksz = 512;
+	data.blocks = blocks;
+	data.flags = MMC_DATA_READ;
+	data.sg = sgl;
+	data.sg_len = sg_len;
+	mmc_set_data_timeout(&data, card);
+
+	mrq.cmd = &cmd;
+	mrq.data = &data;
+	mrq.stop = &stop;
+	mmc_wait_for_req(card->host, &mrq);
+
+	if (cmd.error)
+		return cmd.error;
+	if (data.error)
+		return data.error;
+	return stop.error;
+}
+
+/*
+ * Second line of defence: check the negotiated mode can really move data.
  *
- * The primary signal is the tuning result, which is deterministic. This catches
- * a mode that tuned but still cannot transfer, turning it into a recoverable
- * init failure that the caller answers by retrying a rung slower.
+ * The primary signal is the tuning result, but passing tuning is not enough
+ * on a marginal board: on the RG DS Plus boot slot at 198 MHz a driver type
+ * passed tuning and a single-block read of sector 0, and the next multi-block
+ * read failed, so the partition table was unreadable and the boot died with
+ * no fallback left to run. So read 64 KiB at a time, the way the block layer
+ * does: three reads normally, 384 blocks each with its own CRC, which a
+ * marginal link does not get through. A re-init after I/O errors reads
+ * sixteen, spread over the first 512 MiB: the errors may have been the card
+ * itself (a worn sector), which this does not trip on, or the link, which it
+ * does. A failure here is an init failure, which the caller answers with the
+ * next driver type, clock or mode.
+ *
+ * The buffer is single pages, so the check never needs a large contiguous
+ * allocation, and GFP_NOIO, since this can run while the card's own queue is
+ * stalled in error recovery. Reads are kept within the host's limits.
  *
  * Note what this cannot see. A wrong DDR sampling edge can deliver every bit
  * correctly and still assemble the bytes in the wrong order, and because the
  * CRC is checked on the serial stream the transfer completes with no error at
  * all. Such a mode passes this check, which is precisely why the tuning result
- * is not discarded and this is not relied on alone.
+ * is not discarded and this is not relied on alone. Nor does it test writes.
  */
+#define SD_VERIFY_PAGES		16	/* 64 KiB a read */
+#define SD_VERIFY_STEP		65536	/* sectors between strict reads, 32 MiB */
+
 static int mmc_sd_verify_access(struct mmc_card *card)
 {
-	void *buf;
-	int err;
+	static const u32 normal[] = { 0, 32768, 262144 };	/* 0, 16, 128 MiB */
+	struct mmc_host *host = card->host;
+	bool strict = host->index < SD_DRV_STATE_HOSTS &&
+		sd_drv_state[host->index].strict_verify;
+	unsigned int reads = strict ? 16 : ARRAY_SIZE(normal);
+	struct scatterlist sg[SD_VERIFY_PAGES];
+	struct page *pages[SD_VERIFY_PAGES] = {};
+	unsigned int blocks, npages;
+	u64 sectors;
+	int err = 0;
+	int i;
 
-	buf = kmalloc(512, GFP_KERNEL);
-	if (!buf)
-		return 0;	/* cannot check; do not condemn the card for it */
+	if (card->csd.read_blkbits < 9)
+		return 0;	/* no sane capacity to place reads in */
+	sectors = (u64)card->csd.capacity << (card->csd.read_blkbits - 9);
 
-	err = mmc_send_adtc_data(card, card->host, MMC_READ_SINGLE_BLOCK, 0,
-				 buf, 512);
-	kfree(buf);
+	blocks = min3(SD_VERIFY_PAGES * (PAGE_SIZE / 512),
+		      host->max_blk_count, host->max_req_size / 512);
+	npages = DIV_ROUND_UP(blocks * 512, PAGE_SIZE);
+	if (npages > host->max_segs) {
+		npages = host->max_segs;
+		blocks = npages * (PAGE_SIZE / 512);
+	}
+	/* a host whose segments are shorter than a page: one short segment */
+	if (host->max_seg_size < PAGE_SIZE) {
+		npages = 1;
+		blocks = min_t(unsigned int, blocks, host->max_seg_size / 512);
+	}
+	if (!blocks || !npages)
+		return 0;
 
-	if (err)
-		pr_warn("%s: cannot read sector 0 in the negotiated mode (%d)\n",
-			mmc_hostname(card->host), err);
+	sg_init_table(sg, npages);
+	for (i = 0; i < npages; i++) {
+		unsigned int len = min_t(unsigned int, PAGE_SIZE,
+					 blocks * 512 - i * PAGE_SIZE);
+
+		pages[i] = alloc_page(GFP_NOIO | __GFP_NOWARN);
+		if (!pages[i]) {
+			pr_warn_once("%s: no memory to check the SD mode, skipping it\n",
+				     mmc_hostname(host));
+			goto out;
+		}
+		sg_set_page(&sg[i], pages[i], len, 0);
+	}
+
+	for (i = 0; i < reads && !err; i++) {
+		u32 sector = strict ? i * SD_VERIFY_STEP : normal[i];
+
+		if (sector + blocks > sectors)
+			break;
+		err = mmc_sd_read_blocks(card, sector, sg, npages, blocks);
+		if (err)
+			pr_warn("%s: cannot read %u KiB at sector %u in the negotiated mode (%d)\n",
+				mmc_hostname(host), blocks / 2, sector, err);
+	}
+
+out:
+	for (i = 0; i < npages; i++)
+		if (pages[i])
+			__free_page(pages[i]);
 
 	return err;
 }
@@ -1955,7 +2108,7 @@ static int _mmc_sd_resume(struct mmc_host *host)
 		goto out;
 
 	mmc_power_up(host, host->card->ocr);
-	err = mmc_sd_init_card_fallback(host, host->card->ocr, host->card);
+	err = mmc_sd_init_card_fallback(host, host->card->ocr, host->card, false);
 	mmc_card_clr_suspended(host->card);
 
 out:
@@ -2008,7 +2161,8 @@ static int mmc_sd_runtime_resume(struct mmc_host *host)
 static int mmc_sd_hw_reset(struct mmc_host *host)
 {
 	mmc_power_cycle(host, host->card->ocr);
-	return mmc_sd_init_card_fallback(host, host->card->ocr, host->card);
+	/* error recovery (the block layer, or mmc_test) resets the card */
+	return mmc_sd_init_card_fallback(host, host->card->ocr, host->card, true);
 }
 
 static const struct mmc_bus_ops mmc_sd_ops = {
@@ -2098,11 +2252,12 @@ static int mmc_sd_init_attempt(struct mmc_host *host, u32 rocr,
 }
 
 /*
- * The SDR104 rung: the driver type the card last worked with first (on a
+ * SDR104 at one clock: the driver type the card last worked with first (on a
  * re-init), then each other type the card offers.
  */
-static int mmc_sd_init_sdr104(struct mmc_host *host, u32 rocr,
-			      struct mmc_card *oldcard, int proven, int *attempts)
+static int mmc_sd_init_sdr104_types(struct mmc_host *host, u32 rocr,
+				    struct mmc_card *oldcard, int proven,
+				    int *attempts)
 {
 	int err = -EIO;
 	int i;
@@ -2127,14 +2282,44 @@ static int mmc_sd_init_sdr104(struct mmc_host *host, u32 rocr,
 			    !(sd_drv_card_types(host) & BIT(drv))))
 			continue;
 		if (*attempts)
-			pr_info("%s: SDR104 init failed (%d), trying card driver type %c (card offers %#x)\n",
+			pr_info("%s: SDR104 init failed (%d), trying card driver type %c at up to %u Hz (card offers %#x)\n",
 				mmc_hostname(host), err, "BACD"[drv],
-				sd_drv_card_types(host));
+				host->f_max, sd_drv_card_types(host));
 		err = mmc_sd_init_attempt(host, rocr, oldcard, drv, attempts);
 		if (!err || mmc_sd_card_gone(host, err))
 			return err;
 	}
 
+	return err;
+}
+
+/*
+ * The SDR104 rung: each clock tier in turn, from the one the card was proven
+ * at on a re-init (never a faster one), every driver type at each.
+ */
+static int mmc_sd_init_sdr104(struct mmc_host *host, u32 rocr,
+			      struct mmc_card *oldcard, int proven_drv,
+			      int proven_tier, int *attempts)
+{
+	int tiers = sd_clk_tiers(host);
+	int start = proven_tier > 0 ? min(proven_tier, tiers - 1) : 0;
+	int err = -EIO;
+	int t;
+
+	for (t = start; t < tiers; t++) {
+		sd_set_clk_tier(host, t);
+		err = mmc_sd_init_sdr104_types(host, rocr, oldcard,
+					       t == start ? proven_drv : -1,
+					       attempts);
+		if (!err || mmc_sd_card_gone(host, err))
+			return err;
+		if (t + 1 < tiers)
+			pr_warn("%s: SDR104 failed at up to %u Hz (%d), trying a lower clock\n",
+				mmc_hostname(host), host->f_max, err);
+	}
+
+	/* SDR104 is given up: the slower modes run under the full maximum */
+	sd_set_clk_tier(host, 0);
 	return err;
 }
 
@@ -2145,12 +2330,13 @@ static int mmc_sd_init_sdr104(struct mmc_host *host, u32 rocr,
  *
  * Try the rungs in order and stop at the first one that completes init, which
  * now includes reading a real sector. At SDR104 each of the card's output
- * driver types is tried before the rung is given up. Only an init failure
+ * driver types is tried, at the full clock and then at a lower one, before
+ * the rung is given up. Only an init failure
  * drives the step down; a card that is simply absent or broken fails every
  * rung and is reported as before, just after a few more attempts.
  *
- * A re-init starts at the rung and driver type the card was proven at and
- * never climbs above them, but it can still step down. That matters for the
+ * A re-init starts at the rung, clock and driver type the card was proven at
+ * and never climbs above them, but it can still step down. That matters for the
  * boot card: a resume or reset used to call mmc_sd_init_card() directly, so
  * one failed tuning there left the system without its root filesystem.
  *
@@ -2159,11 +2345,12 @@ static int mmc_sd_init_sdr104(struct mmc_host *host, u32 rocr,
  * probed fresh.
  */
 static int mmc_sd_init_card_fallback(struct mmc_host *host, u32 rocr,
-				     struct mmc_card *oldcard)
+				     struct mmc_card *oldcard, bool after_errors)
 {
 	u32 full_caps = host->caps | host->sd_fallback_masked_caps;
 	u32 proven_mask = host->sd_fallback_masked_caps;
 	int proven_drv = oldcard ? sd_drv_pref(host) : -1;
+	int proven_tier = oldcard ? sd_clk_tier(host) : 0;
 	int attempts = 0;
 	int start = 0;
 	int err = -EIO;
@@ -2176,6 +2363,19 @@ static int mmc_sd_init_card_fallback(struct mmc_host *host, u32 rocr,
 				break;
 			}
 		}
+	}
+
+	/*
+	 * A reset after I/O errors retries the mode the card was proven at,
+	 * as any re-init does, but checks it much harder. The errors may have
+	 * come from the card itself (a worn sector, ECC), which says nothing
+	 * about the link and must not cost the card its speed; a link that has
+	 * become marginal fails the stricter read check and steps down.
+	 */
+	if (oldcard && after_errors && host->index < SD_DRV_STATE_HOSTS) {
+		sd_drv_state[host->index].strict_verify = true;
+		pr_warn("%s: SD reset after I/O errors, checking the mode harder\n",
+			mmc_hostname(host));
 	}
 
 	for (i = start; i < ARRAY_SIZE(sd_fallback_rungs); i++) {
@@ -2191,6 +2391,7 @@ static int mmc_sd_init_card_fallback(struct mmc_host *host, u32 rocr,
 		if (host->caps & MMC_CAP_UHS_SDR104)
 			err = mmc_sd_init_sdr104(host, rocr, oldcard,
 						 i == start ? proven_drv : -1,
+						 i == start ? proven_tier : 0,
 						 &attempts);
 		else
 			/* the power-on default, asked for explicitly */
@@ -2198,6 +2399,8 @@ static int mmc_sd_init_card_fallback(struct mmc_host *host, u32 rocr,
 						  &attempts);
 
 		if (!err) {
+			if (host->index < SD_DRV_STATE_HOSTS)
+				sd_drv_state[host->index].strict_verify = false;
 			if (mask != proven_mask || attempts > 1)
 				pr_warn("%s: SD %s at timing %u, %uHz, card driver type %c, after %d attempts\n",
 					mmc_hostname(host),
@@ -2217,11 +2420,15 @@ static int mmc_sd_init_card_fallback(struct mmc_host *host, u32 rocr,
 				err, host->ios.timing);
 	}
 
+	if (host->index < SD_DRV_STATE_HOSTS)
+		sd_drv_state[host->index].strict_verify = false;
+
 	if (oldcard) {
 		/* keep what the card was proven at, for the next attempt */
 		host->caps = full_caps & ~proven_mask;
 		host->sd_fallback_masked_caps = proven_mask;
 		sd_set_drv_pref(host, proven_drv);
+		sd_set_clk_tier(host, proven_tier);
 	} else {
 		mmc_sd_restore_caps(host);
 	}
@@ -2279,7 +2486,7 @@ int mmc_attach_sd(struct mmc_host *host)
 	 * actually carries data. A good card succeeds on the first attempt and
 	 * keeps every capability, so the fast path is unchanged.
 	 */
-	err = mmc_sd_init_card_fallback(host, rocr, NULL);
+	err = mmc_sd_init_card_fallback(host, rocr, NULL, false);
 	if (err)
 		goto err;
 

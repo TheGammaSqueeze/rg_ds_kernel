@@ -1463,7 +1463,7 @@
 	 * card offers before stepping down to DDR50. 36 phases keep tuning
 	 * short for a window that spans most of the circle.
 	 */
-	max-frequency = <150000000>;
+	max-frequency = <200000000>;
 	rockchip,desired-num-phases = <36>;
 	sd-uhs-sdr104;
 	supports-sd;
