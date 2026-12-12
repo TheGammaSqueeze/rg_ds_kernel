@@ -242,6 +242,11 @@ struct dw_mci {
 	struct hrtimer		fault_timer;
 #endif
 	bool			need_xfer_timer;
+	/*
+	 * Nonzero while a platform tuning sweep runs: the most any one data
+	 * transfer may wait, so a sample point that gets no data fails fast.
+	 */
+	unsigned int		tuning_data_timeout_ns;
 	struct timer_list       xfer_timer;
 	bool			is_rv1106_sd;
 	struct pinctrl		*pinctrl;
@@ -426,6 +431,7 @@ struct dw_mci_board {
 #define SDMMC_GET_FCNT(x)		(((x)>>17) & 0x1FFF)
 #define SDMMC_STATUS_DMA_REQ		BIT(31)
 #define SDMMC_STATUS_BUSY		BIT(9)
+#define SDMMC_STATUS_DATA_SM_BUSY	BIT(10)
 /* FIFOTH register defines */
 #define SDMMC_SET_FIFOTH(m, r, t)	(((m) & 0x7) << 28 | \
 					 ((r) & 0xFFF) << 16 | \
@@ -621,4 +627,6 @@ struct dw_mci_drv_data {
 					  unsigned int timeout_ns);
 	u32		(*get_drto_clks)(struct dw_mci *host);
 };
+bool dw_mci_settle_after_tuning_phase(struct dw_mci *host);
+
 #endif /* _DW_MMC_H_ */

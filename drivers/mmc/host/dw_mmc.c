@@ -1336,6 +1336,10 @@ static void dw_mci_set_data_timeout(struct dw_mci *host,
 	u32 clk_div, tmout;
 	u64 tmp;
 
+	if (host->tuning_data_timeout_ns &&
+	    (!timeout_ns || timeout_ns > host->tuning_data_timeout_ns))
+		timeout_ns = host->tuning_data_timeout_ns;
+
 	if (drv_data && drv_data->set_data_timeout)
 		return drv_data->set_data_timeout(host, timeout_ns);
 
@@ -1880,6 +1884,38 @@ ciu_out:
 
 	return ret;
 }
+
+/*
+ * Called by a platform tuning sweep after a phase failed. A tuning read at a
+ * bad sample phase can leave the data state machine running, or the card
+ * holding DAT0, and the next command then finds a controller that never
+ * finishes even a clock update: on the RG DS Plus that hung the boot with
+ * endless "Timeout sending command" for the boot card. Give the controller
+ * and the card 2 ms to go idle, which is twice the data timeout a sweep uses,
+ * and reset the controller only if they don't. A reset straight after every
+ * failed phase is not the same thing: a phase can fail with the state machine
+ * busy for a moment, and resetting then is what disturbs the card.
+ *
+ * Returns true if it had to reset.
+ */
+bool dw_mci_settle_after_tuning_phase(struct dw_mci *host)
+{
+	const u32 busy = SDMMC_STATUS_BUSY | SDMMC_STATUS_DATA_SM_BUSY;
+	u32 status;
+
+	if (!readl_poll_timeout_atomic(host->regs + SDMMC_STATUS, status,
+				       !(status & busy), 5, 2 * USEC_PER_MSEC))
+		return false;
+
+	dev_dbg(host->dev, "controller still busy after a tuning phase (status %#x), resetting\n",
+		status);
+	/* the request path and the tasklet reset under this lock too */
+	spin_lock_bh(&host->lock);
+	dw_mci_reset(host);
+	spin_unlock_bh(&host->lock);
+	return true;
+}
+EXPORT_SYMBOL_GPL(dw_mci_settle_after_tuning_phase);
 
 static const struct mmc_host_ops dw_mci_ops = {
 	.request		= dw_mci_request,

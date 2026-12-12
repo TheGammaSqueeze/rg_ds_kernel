@@ -12,6 +12,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/rockchip/cpu.h>
 #include <linux/slab.h>
+#include <linux/ktime.h>
 
 #include "dw_mmc.h"
 #include "dw_mmc-pltfm.h"
@@ -275,6 +276,45 @@ static void dw_mci_rk3288_set_ios(struct dw_mci *host, struct mmc_ios *ios)
 #define TUNING_ITERATION_TO_PHASE(i, num_phases) \
 		(DIV_ROUND_UP((i) * 360, num_phases))
 
+/*
+ * Longest wait for one tuning block during a sweep. A sample point that
+ * garbles the command response gets no data back at all, and without a limit
+ * the controller sits out the core's whole tuning timeout, which the 24-bit
+ * TMOUT field turns into roughly 112 ms at 148.5 MHz, once per bad point. A
+ * good point delivers its 64 bytes in well under a millisecond, but not in
+ * tens of microseconds on every card: some take close to 400 us, so a much
+ * tighter limit would reject good points and skew the window.
+ */
+#define RK_TUNE_BLOCK_WAIT_US	1000
+
+/*
+ * One character per phase in the sweep report. Upper case and 'r' are the
+ * command half of CMD19 failing, lower case the data half.
+ */
+static char dw_mci_rockchip_tuning_mark(int err, int cmd_err)
+{
+	if (cmd_err == -ETIMEDOUT)
+		return 'r';		/* no response to the command */
+	if (cmd_err == -EILSEQ)
+		return 'R';		/* response with a CRC error */
+	if (cmd_err)
+		return 'X';
+
+	switch (err) {
+	case 0:
+		return '+';		/* block came back intact */
+	case -EILSEQ:
+		return 'c';		/* data CRC error */
+	case -ETIMEDOUT:
+		return 't';		/* no data in time */
+	case -EIO:
+		return 'p';		/* block came back with the wrong pattern */
+	default:
+		return 'x';
+	}
+}
+
+
 static int dw_mci_v2_execute_tuning(struct dw_mci_slot *slot, u32 opcode)
 {
 	struct dw_mci *host = slot->host;
@@ -341,6 +381,19 @@ static int dw_mci_rk3288_execute_tuning(struct dw_mci_slot *slot, u32 opcode)
 	int longest_range_len = -1;
 	int longest_range = -1;
 	int middle_phase, real_middle_phase;
+	char *sweep;
+	ktime_t t_start;
+	s64 t_us;
+	int err, cmd_err;
+	int resets = 0;
+	/*
+	 * Only SDR104 gets the full-circle sweep below. DDR50 and SDR50 (the
+	 * SDIO Wi-Fi) keep the vendor sweep exactly as it was, so nothing that
+	 * already worked changes behaviour.
+	 */
+	bool sdr104 = mmc->ios.timing == MMC_TIMING_UHS_SDR104;
+	/* a coarse sweep can afford to try every phase */
+	bool coarse = priv->num_phases <= 72;
 
 	if (IS_ERR(priv->sample_clk)) {
 		dev_err(host->dev, "Tuning clock (sample_clk) not defined.\n");
@@ -358,10 +411,29 @@ static int dw_mci_rk3288_execute_tuning(struct dw_mci_slot *slot, u32 opcode)
 	if (!ranges)
 		return -ENOMEM;
 
-	/* Try each phase and extract good ranges */
+	/*
+	 * One character per phase for the sweep report below; '.' stays on the
+	 * phases the skip rule never tried.
+	 */
+	sweep = kmalloc(priv->num_phases + 1, GFP_KERNEL);
+	if (sweep) {
+		memset(sweep, '.', priv->num_phases);
+		sweep[priv->num_phases] = '\0';
+	}
+
+	/*
+	 * Try each phase and extract the good ranges. At SDR104 that is the
+	 * whole clock period: on the RG DS Plus boot slot the usable window
+	 * wraps through 270-360 and its middle can sit there (290 degrees on
+	 * one card), so the vendor cut at 270 both hid good phases and split
+	 * one window into two smaller ones.
+	 */
+	host->tuning_data_timeout_ns = RK_TUNE_BLOCK_WAIT_US * NSEC_PER_USEC;
+	t_start = ktime_get();
 	for (i = 0; i < priv->num_phases; ) {
 		/* Cannot guarantee any phases larger than 270 would work well */
-		if (TUNING_ITERATION_TO_PHASE(i, priv->num_phases) > 270)
+		if (!sdr104 &&
+		    TUNING_ITERATION_TO_PHASE(i, priv->num_phases) > 270)
 			break;
 		if (priv->usrid == USRID_INTER_PHASE)
 			rockchip_mmc_set_phase(host, true,
@@ -370,7 +442,13 @@ static int dw_mci_rk3288_execute_tuning(struct dw_mci_slot *slot, u32 opcode)
 			clk_set_phase(priv->sample_clk,
 				TUNING_ITERATION_TO_PHASE(i, priv->num_phases));
 
-		v = !mmc_send_tuning(mmc, opcode, NULL);
+		cmd_err = 0;
+		err = mmc_send_tuning(mmc, opcode, &cmd_err);
+		v = !err;
+		if (sweep)
+			sweep[i] = dw_mci_rockchip_tuning_mark(err, cmd_err);
+		if (!v && sdr104 && dw_mci_settle_after_tuning_phase(host))
+			resets++;
 
 		if (i == 0)
 			first_v = v;
@@ -382,8 +460,13 @@ static int dw_mci_rk3288_execute_tuning(struct dw_mci_slot *slot, u32 opcode)
 		if (v) {
 			ranges[range_count-1].end = i;
 			i++;
-		} else if (i == priv->num_phases - 1) {
-			/* No extra skipping rules if we're at the end */
+		} else if (i == priv->num_phases - 1 || (sdr104 && coarse)) {
+			/*
+			 * No skipping at the end, nor in a coarse SDR104 sweep:
+			 * a bad phase fails within the 1 ms tuning timeout, and
+			 * a 20 degree skip is two of its steps and can step
+			 * over a narrow window.
+			 */
 			i++;
 		} else {
 			/*
@@ -400,8 +483,13 @@ static int dw_mci_rk3288_execute_tuning(struct dw_mci_slot *slot, u32 opcode)
 
 		prev_v = v;
 	}
+	host->tuning_data_timeout_ns = 0;
+	t_us = ktime_us_delta(ktime_get(), t_start);
 
 	if (range_count == 0) {
+		dev_warn(host->dev,
+			 "tuning at %u Hz: %s, no good phase, %d resets, %lld us\n",
+			 mmc->ios.clock, sweep ? sweep : "?", resets, t_us);
 		dev_warn(host->dev, "All phases bad!");
 		/*
 		 * The sweep above moved the sample clock as it probed, so on the
@@ -436,8 +524,10 @@ static int dw_mci_rk3288_execute_tuning(struct dw_mci_slot *slot, u32 opcode)
 			rockchip_mmc_set_phase(host, true, priv->default_sample_phase);
 		else
 			clk_set_phase(priv->sample_clk, priv->default_sample_phase);
-		dev_info(host->dev, "All phases work, using default phase %d.",
-			 priv->default_sample_phase);
+		dev_info(host->dev,
+			 "tuning at %u Hz: %s, all phases work, default phase %d, %lld us\n",
+			 mmc->ios.clock, sweep ? sweep : "?",
+			 priv->default_sample_phase, t_us);
 		goto free;
 	}
 
@@ -475,25 +565,46 @@ static int dw_mci_rk3288_execute_tuning(struct dw_mci_slot *slot, u32 opcode)
 	real_middle_phase = TUNING_ITERATION_TO_PHASE(middle_phase, priv->num_phases);
 
 	/*
-	 * Since we cut out 270 ~ 360, the original algorithm
-	 * still rolling ranges before and after 270 together
-	 * in some corner cases, we should adjust it to avoid
-	 * using any middle phase located between 270 and 360.
-	 * By calculatiion, it happends due to the bad phases
-	 * lay between 90 ~ 180. So others are all fine to chose.
-	 * Pick 270 is a better choice in those cases. In case of
-	 * bad phases exceed 180, the middle phase of rollback
-	 * would be bigger than 315, so we chose 360.
+	 * At SDR104 the whole circle was swept, so the middle of the longest
+	 * window is a phase that was tried and passed, wherever it falls.
+	 * Elsewhere 270-360 was never tried: keep the vendor clamp.
 	 */
-	if (real_middle_phase > 270) {
+	if (!sdr104 && real_middle_phase > 270) {
 		if (real_middle_phase < 315)
 			real_middle_phase = 270;
 		else
 			real_middle_phase = 360;
 	}
 
-	dev_info(host->dev, "Successfully tuned phase to %d\n",
-		 real_middle_phase);
+	/*
+	 * A narrow SDR104 window is a card and board that only just work at
+	 * 148.5 MHz, and would show up later as CRC errors and retunes. Below
+	 * a third of the circle, fail the tuning instead: the SD core then
+	 * tries the card's other output driver types, and DDR50 after them.
+	 * The cards measured on the RG DS Plus get 30 to 34 of 36 phases.
+	 */
+	if (sdr104 && longest_range_len * 3 < priv->num_phases) {
+		dev_warn(host->dev,
+			 "tuning at %u Hz: %s, window of %d of %d phases is too narrow, %lld us\n",
+			 mmc->ios.clock, sweep ? sweep : "?",
+			 longest_range_len, priv->num_phases, t_us);
+		if (priv->usrid == USRID_INTER_PHASE)
+			rockchip_mmc_set_phase(host, true, priv->default_sample_phase);
+		else
+			clk_set_phase(priv->sample_clk, priv->default_sample_phase);
+		ret = -EIO;
+		goto free;
+	}
+
+	dev_info(host->dev,
+		 "tuning at %u Hz: %s, window %d-%d (%d of %d), phase %d, %d resets, %lld us\n",
+		 mmc->ios.clock, sweep ? sweep : "?",
+		 TUNING_ITERATION_TO_PHASE(ranges[longest_range].start,
+					   priv->num_phases),
+		 TUNING_ITERATION_TO_PHASE(ranges[longest_range].end,
+					   priv->num_phases),
+		 longest_range_len, priv->num_phases, real_middle_phase, resets,
+		 t_us);
 
 	if (priv->usrid == USRID_INTER_PHASE)
 		rockchip_mmc_set_phase(host, true, real_middle_phase);
@@ -501,6 +612,7 @@ static int dw_mci_rk3288_execute_tuning(struct dw_mci_slot *slot, u32 opcode)
 		clk_set_phase(priv->sample_clk, real_middle_phase);
 
 free:
+	kfree(sweep);
 	kfree(ranges);
 	return ret;
 }
@@ -535,6 +647,7 @@ static int dw_mci_rk3288_parse_dt(struct dw_mci *host)
 
 	if (of_property_read_bool(np, "rockchip,use-v2-tuning"))
 		priv->use_v2_tuning = true;
+
 
 	priv->drv_clk = devm_clk_get(host->dev, "ciu-drive");
 	if (IS_ERR(priv->drv_clk))
