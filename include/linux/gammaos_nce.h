@@ -30,7 +30,15 @@ struct gammaos_nce_hooks {
 	bool (*fault)(int sig, int code, unsigned long addr);
 	/* the current thread is about to return to user mode with work pending */
 	void (*resume)(struct pt_regs *regs);
+	/* optional: a 64-bit system call GAMMAOS_NCE_RUN_NR, made with interrupts on and the call
+	 * marked as none (no restart): true when the module took it, its result in x0 */
+	bool (*run)(struct pt_regs *regs);
 };
+
+/* The system call number the module's runner enters the guest with: no file lookup, permission or
+ * notification work of a write() or ioctl() to the device on every entry. Outside the kernel's
+ * range, so a kernel or module without it answers -ENOSYS. */
+#define GAMMAOS_NCE_RUN_NR 0x4e43
 
 #ifdef CONFIG_GAMMAOS_NCE_HOOKS
 
@@ -83,11 +91,25 @@ static __always_inline void gammaos_nce_resume(struct pt_regs *regs)
 	rcu_read_unlock();
 }
 
+static __always_inline bool gammaos_nce_run(struct pt_regs *regs)
+{
+	const struct gammaos_nce_hooks *h;
+	bool taken = false;
+
+	rcu_read_lock();
+	h = rcu_dereference(gammaos_nce_hooks);
+	if (h && h->run)
+		taken = h->run(regs);
+	rcu_read_unlock();
+	return taken;
+}
+
 #else
 
 static inline bool gammaos_nce_svc(struct pt_regs *regs) { return false; }
 static inline bool gammaos_nce_fault(int sig, int code, unsigned long addr) { return false; }
 static inline void gammaos_nce_resume(struct pt_regs *regs) { }
+static inline bool gammaos_nce_run(struct pt_regs *regs) { return false; }
 
 #endif /* CONFIG_GAMMAOS_NCE_HOOKS */
 
