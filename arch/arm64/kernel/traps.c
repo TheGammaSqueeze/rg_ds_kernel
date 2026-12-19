@@ -11,6 +11,7 @@
 #include <linux/signal.h>
 #include <linux/kallsyms.h>
 #include <linux/kprobes.h>
+#include <linux/gammaos_nce.h>
 #include <linux/spinlock.h>
 #include <linux/uaccess.h>
 #include <linux/hardirq.h>
@@ -272,6 +273,9 @@ static void arm64_show_signal(int signo, const char *str)
 void arm64_force_sig_fault(int signo, int code, unsigned long far,
 			   const char *str)
 {
+	/* GammaOS: a 3DS guest's fault under native execution goes to the emulator, unlogged */
+	if (signo != SIGKILL && gammaos_nce_fault(signo, code, far))
+		return;
 	arm64_show_signal(signo, str);
 	if (signo == SIGKILL)
 		force_sig(SIGKILL);
