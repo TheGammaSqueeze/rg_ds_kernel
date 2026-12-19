@@ -12,6 +12,7 @@
  */
 
 #include <linux/slab.h>
+#include <linux/gammaos_nce.h>
 #include <linux/export.h>
 #include <linux/init.h>
 #include <linux/sched/mm.h>
@@ -1728,6 +1729,9 @@ int force_sig_fault_to_task(int sig, int code, void __user *addr
 int force_sig_fault(int sig, int code, void __user *addr
 	___ARCH_SI_IA64(int imm, unsigned int flags, unsigned long isr))
 {
+	/* GammaOS: the fault call sites that do not go through arm64_force_sig_fault */
+	if (gammaos_nce_fault(sig, code, (unsigned long)addr))
+		return 0;
 	return force_sig_fault_to_task(sig, code, addr
 				       ___ARCH_SI_IA64(imm, flags, isr), current);
 }

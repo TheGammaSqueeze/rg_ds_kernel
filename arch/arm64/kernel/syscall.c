@@ -3,6 +3,7 @@
 #include <linux/compiler.h>
 #include <linux/context_tracking.h>
 #include <linux/errno.h>
+#include <linux/gammaos_nce.h>
 #include <linux/nospec.h>
 #include <linux/ptrace.h>
 #include <linux/randomize_kstack.h>
@@ -207,6 +208,9 @@ void do_el0_svc(struct pt_regs *regs)
 #ifdef CONFIG_COMPAT
 void do_el0_svc_compat(struct pt_regs *regs)
 {
+	/* GammaOS: a 3DS guest's system call under native execution goes to the emulator */
+	if (gammaos_nce_svc(regs))
+		return;
 	el0_svc_common(regs, regs->regs[7], __NR_compat_syscalls,
 		       compat_sys_call_table);
 }

@@ -374,6 +374,16 @@ source "arch/arm64/Kconfig.platforms"
 
 menu "Kernel Features"
 
+config GAMMAOS_NCE_HOOKS
+	bool "Direct exception path calls for azahar-nano's native execution module"
+	depends on COMPAT
+	default y
+	help
+	  GammaOS: lets the gammaos_nce32 module, which runs a 3DS guest's 32-bit code on the
+	  emulator's own thread, see that thread's 32-bit system calls, faults and returns to user
+	  mode through direct calls behind a static branch (include/linux/gammaos_nce.h), instead of
+	  tracepoints that every thread of the console pays for. Off until the module attaches.
+
 menu "ARM errata workarounds via the alternatives framework"
 
 config AMPERE_ERRATUM_AC03_CPU_38
