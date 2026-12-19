@@ -6,8 +6,13 @@
 #include <linux/errno.h>
 #include <linux/export.h>
 #include <linux/gammaos_nce.h>
+#include <linux/moduleparam.h>
 #include <linux/mutex.h>
 #include <linux/rcupdate.h>
+
+/* (the interface's version for user space, which picks the module to load by it) */
+static int abi = GAMMAOS_NCE_ABI;
+module_param(abi, int, 0444);
 
 DEFINE_STATIC_KEY_FALSE(gammaos_nce_on);
 EXPORT_SYMBOL_GPL(gammaos_nce_on);

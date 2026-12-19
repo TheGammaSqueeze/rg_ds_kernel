@@ -40,6 +40,11 @@ struct gammaos_nce_hooks {
  * range, so a kernel or module without it answers -ENOSYS. */
 #define GAMMAOS_NCE_RUN_NR 0x4e43
 
+/* The version of this interface, readable at /sys/module/gammaos_nce/parameters/abi: a module is
+ * built for one version and does not load on a kernel with another (its symbol versions differ).
+ * 1: svc, fault, resume. 2: and run. */
+#define GAMMAOS_NCE_ABI 2
+
 #ifdef CONFIG_GAMMAOS_NCE_HOOKS
 
 DECLARE_STATIC_KEY_FALSE(gammaos_nce_on);
