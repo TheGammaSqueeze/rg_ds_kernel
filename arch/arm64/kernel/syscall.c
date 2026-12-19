@@ -202,6 +202,18 @@ static inline void fp_user_discard(void)
 void do_el0_svc(struct pt_regs *regs)
 {
 	fp_user_discard();
+#ifdef CONFIG_GAMMAOS_NCE_HOOKS
+	/* the native execution module's entry into the guest (include/linux/gammaos_nce.h): set up
+	 * as el0_svc_common sets up a call, then the module's; not taken, it is an unknown call */
+	if (unlikely(regs->regs[8] == GAMMAOS_NCE_RUN_NR) &&
+	    static_branch_unlikely(&gammaos_nce_on)) {
+		regs->orig_x0 = regs->regs[0];
+		regs->syscallno = NO_SYSCALL;
+		local_daif_restore(DAIF_PROCCTX);
+		if (gammaos_nce_run(regs))
+			return;
+	}
+#endif
 	el0_svc_common(regs, regs->regs[8], __NR_syscalls, sys_call_table);
 }
 
