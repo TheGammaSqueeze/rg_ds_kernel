@@ -22,6 +22,16 @@
 #include <linux/sensor-dev.h>
 #include <linux/icm4260x.h>
 
+/*
+ * The Rockchip sensors HAL converts gyro counts with the +/-2000 dps scale
+ * (16.4 counts per deg/s). Program the same range here: the old value 0x66
+ * selected +/-250 dps, so every rate reached Android eight times too large
+ * and fast turns clipped at 250 deg/s. Output data rate stays at 800 Hz.
+ */
+#define ICM4260X_GYRO_FS_2000DPS	0
+#define ICM4260X_GYRO_CONFIG0_VALUE \
+	((ICM4260X_GYRO_FS_2000DPS << SHIFT_GYRO_FS_SEL) | BIT_SENSOR_ODR_800HZ)
+
 static int sensor_active(struct i2c_client *client, int enable, int rate)
 {
 	struct sensor_private_data *sensor =
@@ -47,8 +57,9 @@ static int sensor_active(struct i2c_client *client, int enable, int rate)
 			"%s: fail to set pwr_mgmt0(%d)\n", __func__, result);
 		return result;
 	}
-	/*set powerdown will make scale change*/
-	sensor_write_reg(client, ICM4260X_GYRO_CONFIG0, 0x66);
+	/* leaving power down can reset the scale, so set it again */
+	sensor_write_reg(client, ICM4260X_GYRO_CONFIG0,
+			 ICM4260X_GYRO_CONFIG0_VALUE);
 	/* Gyroscope needs to be kept ON for a minimum of 45ms */
 	usleep_range(45*1000, 45*1010);
 
@@ -66,8 +77,8 @@ static int sensor_init(struct i2c_client *client)
 	 * init on icm42607_acc.c
 	 */
 
-	/* set +/-2g scale select for accelerometer UI interface output*/
-	value = 0x66;
+	/* gyro full scale and output data rate */
+	value = ICM4260X_GYRO_CONFIG0_VALUE;
 	ret = sensor_write_reg(client, ICM4260X_GYRO_CONFIG0, value);
 	if (ret)
 		return ret;
